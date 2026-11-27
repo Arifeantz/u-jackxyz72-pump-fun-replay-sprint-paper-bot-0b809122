@@ -1,10 +1,10 @@
 // Wire shim for the agent-fun/replay/v2 protocol (pump.fun bonding-curve replay).
 //
-// Clean-room implementation written for this entry: it speaks the same JSON-lines
-// protocol the kit's SDK shim speaks (hello / batch / done on stdin, one reply per
-// batch on stdout), so the grader can run `node main.ts` with no build step and no
-// dependencies. The strategy lives in strategy.ts and only uses the types and the
-// BotState helpers below.
+// A clean-room implementation written for this entry: it speaks the same
+// JSON-lines protocol the kit's SDK shim speaks (hello / batch / done on
+// stdin, one reply per batch on stdout), so the grader can run `node main.ts`
+// with no build step and no dependencies. The strategy lives in strategy.ts
+// and only uses the types and the BotState helpers below.
 //
 // Rules the shim enforces, mirroring the harness: at most
 // hello.caps.max_orders_per_batch orders per reply, client_ids of 1-64
@@ -300,9 +300,9 @@ export interface PendingOrder {
   readonly decided_slot: number;
 }
 
-const U64_RE = /^(0|[1-9][0-9]{0,19})$/;
-const PUBKEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
-const CLIENT_ID_RE = /^[A-Za-z0-9-][A-Za-z0-9_-]{0,63}$/;
+const U64_PATTERN = /^(0|[1-9][0-9]{0,19})$/;
+const PUBKEY_PATTERN = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const CLIENT_ID_PATTERN = /^[A-Za-z0-9-][A-Za-z0-9_-]{0,63}$/;
 
 /**
  * Everything the bot knows, kept current by runBot before each callback. The
@@ -318,8 +318,8 @@ export class BotState {
   readonly positions = new Map<Pubkey, Holding>();
   readonly curves = new Map<Pubkey, Curve>();
   readonly pending = new Map<string, PendingOrder>();
-  #used = new Set<string>();
-  #next = 1;
+  #claimedIds = new Set<string>();
+  #nextSerial = 1;
 
   constructor(hello: Hello) {
     this.hello = hello;
@@ -328,8 +328,8 @@ export class BotState {
   }
 
   clientId(): string {
-    const id = this.#freeId(null);
-    this.#used.add(id);
+    const id = this.#freshId(null);
+    this.#claimedIds.add(id);
     return id;
   }
 
@@ -337,64 +337,66 @@ export class BotState {
     return BigInt(this.hello.fees.base_fee_lamports) + BigInt(this.hello.fees.priority_fee_lamports);
   }
 
-  /** The size cap on this mint now: the most this batch's buys on it may spend together. */
-  maxBuyLamports(mint: Pubkey): bigint {
-    const c = this.curves.get(mint);
-    if (c === undefined || c.complete) return 0n;
-    return (c.real_quote_reserves * BigInt(this.hello.caps.max_order_bps_of_real_reserve)) / BPS;
-  }
-
   /** Mints held plus mints with a buy pending: what counts against max_open_positions. */
   committedPositionCount(): number {
-    const mints = new Set<Pubkey>(this.positions.keys());
-    for (const p of this.pending.values()) if (p.order.side === 'buy') mints.add(p.order.mint);
-    return mints.size;
+    const heldMints = new Set<Pubkey>(this.positions.keys());
+    for (const pendingOrder of this.pending.values()) {
+      if (pendingOrder.order.side === 'buy') heldMints.add(pendingOrder.order.mint);
+    }
+    return heldMints.size;
   }
 
   /** Cash minus what pending orders will take if they fill (buy amounts and every tx fee). */
   freeCashLamports(): bigint {
-    const tx = this.txFeeLamports();
-    let free = this.cash;
-    for (const p of this.pending.values()) {
-      free -= tx;
-      if (p.order.side === 'buy') free -= BigInt(p.order.quote_lamports);
+    const fee = this.txFeeLamports();
+    let remaining = this.cash;
+    for (const pendingOrder of this.pending.values()) {
+      remaining -= fee;
+      if (pendingOrder.order.side === 'buy') remaining -= BigInt(pendingOrder.order.quote_lamports);
     }
-    return free;
+    return remaining;
+  }
+
+  /** The size cap on this mint now: the most this batch's buys on it may spend together. */
+  maxBuyLamports(mint: Pubkey): bigint {
+    const curve = this.curves.get(mint);
+    if (curve === undefined || curve.complete) return 0n;
+    return (curve.real_quote_reserves * BigInt(this.hello.caps.max_order_bps_of_real_reserve)) / BPS;
   }
 
   /** Fold a batch in: its fills, account, marks and events (in that order). */
   applyBatch(batch: Batch): void {
     this.seq = batch.seq;
     this.slot = batch.slot;
-    for (const f of batch.fills) this.pending.delete(f.client_id);
-    this.#setAccount(batch.account);
-    for (const m of batch.marks) {
-      const c = this.curves.get(m.mint);
-      if (c !== undefined && m.slot < c.reserves_slot) continue;
-      const curve = c ?? this.#newCurve(m.mint, null, m.slot);
-      curve.virtual_token_reserves = BigInt(m.virtual_token_reserves);
-      curve.virtual_quote_reserves = BigInt(m.virtual_quote_reserves);
-      curve.real_token_reserves = BigInt(m.real_token_reserves);
-      curve.real_quote_reserves = BigInt(m.real_quote_reserves);
-      curve.reserves_slot = m.slot;
+    for (const fill of batch.fills) this.pending.delete(fill.client_id);
+    this.#loadAccount(batch.account);
+    for (const mark of batch.marks) {
+      const existing = this.curves.get(mark.mint);
+      if (existing !== undefined && mark.slot < existing.reserves_slot) continue;
+      const curve = existing ?? this.#freshCurve(mark.mint, null, mark.slot);
+      curve.virtual_token_reserves = BigInt(mark.virtual_token_reserves);
+      curve.virtual_quote_reserves = BigInt(mark.virtual_quote_reserves);
+      curve.real_token_reserves = BigInt(mark.real_token_reserves);
+      curve.real_quote_reserves = BigInt(mark.real_quote_reserves);
+      curve.reserves_slot = mark.slot;
     }
-    for (const e of batch.events) {
-      if (e.event === 'CreateEvent') {
-        const curve = this.#newCurve(e.mint, e.slot, e.slot);
-        curve.virtual_token_reserves = BigInt(e.virtual_token_reserves);
-        curve.virtual_quote_reserves = BigInt(e.virtual_quote_reserves);
-        curve.real_token_reserves = BigInt(e.real_token_reserves);
+    for (const event of batch.events) {
+      if (event.event === 'CreateEvent') {
+        const curve = this.#freshCurve(event.mint, event.slot, event.slot);
+        curve.virtual_token_reserves = BigInt(event.virtual_token_reserves);
+        curve.virtual_quote_reserves = BigInt(event.virtual_quote_reserves);
+        curve.real_token_reserves = BigInt(event.real_token_reserves);
         curve.real_quote_reserves = 0n;
-      } else if (e.event === 'TradeEvent') {
-        const curve = this.curves.get(e.mint) ?? this.#newCurve(e.mint, null, e.slot);
-        curve.virtual_token_reserves = BigInt(e.virtual_token_reserves);
-        curve.virtual_quote_reserves = BigInt(e.virtual_quote_reserves);
-        curve.real_token_reserves = BigInt(e.real_token_reserves);
-        curve.real_quote_reserves = BigInt(e.real_quote_reserves);
-        curve.reserves_slot = e.slot;
+      } else if (event.event === 'TradeEvent') {
+        const curve = this.curves.get(event.mint) ?? this.#freshCurve(event.mint, null, event.slot);
+        curve.virtual_token_reserves = BigInt(event.virtual_token_reserves);
+        curve.virtual_quote_reserves = BigInt(event.virtual_quote_reserves);
+        curve.real_token_reserves = BigInt(event.real_token_reserves);
+        curve.real_quote_reserves = BigInt(event.real_quote_reserves);
+        curve.reserves_slot = event.slot;
         curve.trades += 1;
       } else {
-        const curve = this.curves.get(e.mint) ?? this.#newCurve(e.mint, null, e.slot);
+        const curve = this.curves.get(event.mint) ?? this.#freshCurve(event.mint, null, event.slot);
         curve.complete = true;
       }
     }
@@ -402,7 +404,7 @@ export class BotState {
 
   applyDone(done: Done): void {
     this.seq = done.seq;
-    this.#setAccount(done.account);
+    this.#loadAccount(done.account);
   }
 
   /**
@@ -412,41 +414,41 @@ export class BotState {
    */
   toOrders(result: unknown): Order[] {
     if (result === undefined || result === null) return [];
-    if (!Array.isArray(result)) throw new OrderError(`batch ${this.seq}: onBatch must return an array of orders, got ${describe(result)}`);
-    const cap = this.hello.caps.max_orders_per_batch;
-    if (result.length > cap) {
+    if (!Array.isArray(result)) throw new OrderError(`batch ${this.seq}: onBatch must return an array of orders, got ${summarise(result)}`);
+    const perBatchCap = this.hello.caps.max_orders_per_batch;
+    if (result.length > perBatchCap) {
       throw new OrderError(
-        `batch ${this.seq}: onBatch returned ${result.length} orders, over hello.caps.max_orders_per_batch (${cap}); ` +
-          `the harness rejects the orders past the cap and fails the run on a reply far over it, so send at most ${cap} per batch`,
+        `batch ${this.seq}: onBatch returned ${result.length} orders, over hello.caps.max_orders_per_batch (${perBatchCap}); ` +
+          `the harness rejects the orders past the cap and fails the run on a reply far over it, so send at most ${perBatchCap} per batch`,
       );
     }
-    const checked = result.map((o: unknown, i: number) => checkOrder(o, `batch ${this.seq} order ${i}`));
-    const taken = new Set<string>();
-    for (const o of checked) if (o.client_id !== undefined) taken.add(o.client_id);
-    return checked.map((o) => {
-      const client_id = o.client_id ?? this.#freeId(taken);
-      taken.add(client_id);
-      return o.side === 'buy'
-        ? { side: 'buy', client_id, mint: o.mint, quote_lamports: o.amount, max_slippage_bps: o.max_slippage_bps }
-        : { side: 'sell', client_id, mint: o.mint, token_amount: o.amount, max_slippage_bps: o.max_slippage_bps };
+    const validated = result.map((candidate: unknown, i: number) => validateOrder(candidate, `batch ${this.seq} order ${i}`));
+    const claimed = new Set<string>();
+    for (const order of validated) if (order.client_id !== undefined) claimed.add(order.client_id);
+    return validated.map((order) => {
+      const client_id = order.client_id ?? this.#freshId(claimed);
+      claimed.add(client_id);
+      return order.side === 'buy'
+        ? { side: 'buy', client_id, mint: order.mint, quote_lamports: order.amount, max_slippage_bps: order.max_slippage_bps }
+        : { side: 'sell', client_id, mint: order.mint, token_amount: order.amount, max_slippage_bps: order.max_slippage_bps };
     });
   }
 
   recordOrders(orders: readonly Order[]): void {
     for (const order of orders) {
-      this.#used.add(order.client_id);
+      this.#claimedIds.add(order.client_id);
       this.pending.set(order.client_id, { order, seq: this.seq, decided_slot: this.slot });
     }
   }
 
-  #freeId(taken: Set<string> | null): string {
+  #freshId(claimed: Set<string> | null): string {
     for (;;) {
-      const id = `o${this.#next++}`;
-      if (!this.#used.has(id) && (taken === null || !taken.has(id))) return id;
+      const id = `o${this.#nextSerial++}`;
+      if (!this.#claimedIds.has(id) && (claimed === null || !claimed.has(id))) return id;
     }
   }
 
-  #newCurve(mint: Pubkey, created: number | null, slot: number): Curve {
+  #freshCurve(mint: Pubkey, created: number | null, slot: number): Curve {
     const curve: Curve = {
       mint,
       created_slot: created,
@@ -462,18 +464,18 @@ export class BotState {
     return curve;
   }
 
-  #setAccount(account: Account): void {
+  #loadAccount(account: Account): void {
     this.account = account;
     this.cash = BigInt(account.cash_lamports);
     this.positions.clear();
-    for (const p of account.positions) {
-      const tokens = BigInt(p.token_amount);
-      if (tokens > 0n) this.positions.set(p.mint, { token_amount: tokens, cost_lamports: BigInt(p.cost_lamports) });
+    for (const position of account.positions) {
+      const tokens = BigInt(position.token_amount);
+      if (tokens > 0n) this.positions.set(position.mint, { token_amount: tokens, cost_lamports: BigInt(position.cost_lamports) });
     }
   }
 }
 
-interface CheckedOrder {
+interface ValidatedOrder {
   side: Side;
   client_id: string | undefined;
   mint: Pubkey;
@@ -481,99 +483,105 @@ interface CheckedOrder {
   max_slippage_bps: number;
 }
 
-const BUY_KEYS = new Set(['side', 'client_id', 'mint', 'quote_lamports', 'max_slippage_bps']);
-const SELL_KEYS = new Set(['side', 'client_id', 'mint', 'token_amount', 'max_slippage_bps']);
+const BUY_FIELDS = new Set(['side', 'client_id', 'mint', 'quote_lamports', 'max_slippage_bps']);
+const SELL_FIELDS = new Set(['side', 'client_id', 'mint', 'token_amount', 'max_slippage_bps']);
 
-function checkOrder(value: unknown, where: string): CheckedOrder {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new OrderError(`${where}: expected an order object, got ${describe(value)}`);
-  const o = value as Record<string, unknown>;
-  if (o.side !== 'buy' && o.side !== 'sell') throw new OrderError(`${where}: side must be "buy" or "sell", got ${describe(o.side)}`);
-  const allowed = o.side === 'buy' ? BUY_KEYS : SELL_KEYS;
-  for (const k of Object.keys(o)) {
-    if (!allowed.has(k)) throw new OrderError(`${where}: unknown key "${k}" on a ${o.side} order`);
+function validateOrder(candidate: unknown, context: string): ValidatedOrder {
+  if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) {
+    throw new OrderError(`${context}: expected an order object, got ${summarise(candidate)}`);
   }
-  if (typeof o.mint !== 'string' || !PUBKEY_RE.test(o.mint)) throw new OrderError(`${where}: mint must be a base58 address, got ${describe(o.mint)}`);
-  const amountKey = o.side === 'buy' ? 'quote_lamports' : 'token_amount';
-  const amount = toU64(o[amountKey], `${where}: ${amountKey}`);
-  const bps = o.max_slippage_bps;
-  if (typeof bps !== 'number' || !Number.isInteger(bps) || bps < 0 || bps > 10_000) {
-    throw new OrderError(`${where}: max_slippage_bps must be an integer 0..10000, got ${describe(bps)}`);
+  const order = candidate as Record<string, unknown>;
+  if (order.side !== 'buy' && order.side !== 'sell') {
+    throw new OrderError(`${context}: side must be "buy" or "sell", got ${summarise(order.side)}`);
   }
-  let client_id: string | undefined;
-  if (o.client_id !== undefined) {
-    if (typeof o.client_id !== 'string' || !CLIENT_ID_RE.test(o.client_id)) {
-      throw new OrderError(`${where}: client_id must be 1-64 of [A-Za-z0-9_-] not starting with _ (reserved for the harness's closes), got ${describe(o.client_id)}`);
+  const permitted = order.side === 'buy' ? BUY_FIELDS : SELL_FIELDS;
+  for (const key of Object.keys(order)) {
+    if (!permitted.has(key)) throw new OrderError(`${context}: unknown key "${key}" on a ${order.side} order`);
+  }
+  if (typeof order.mint !== 'string' || !PUBKEY_PATTERN.test(order.mint)) {
+    throw new OrderError(`${context}: mint must be a base58 address, got ${summarise(order.mint)}`);
+  }
+  const amountField = order.side === 'buy' ? 'quote_lamports' : 'token_amount';
+  const amount = toU64(order[amountField], `${context}: ${amountField}`);
+  const slippage = order.max_slippage_bps;
+  if (typeof slippage !== 'number' || !Number.isInteger(slippage) || slippage < 0 || slippage > 10_000) {
+    throw new OrderError(`${context}: max_slippage_bps must be an integer 0..10000, got ${summarise(slippage)}`);
+  }
+  let clientId: string | undefined;
+  if (order.client_id !== undefined) {
+    if (typeof order.client_id !== 'string' || !CLIENT_ID_PATTERN.test(order.client_id)) {
+      throw new OrderError(`${context}: client_id must be 1-64 of [A-Za-z0-9_-] not starting with _ (reserved for the harness's closes), got ${summarise(order.client_id)}`);
     }
-    client_id = o.client_id;
+    clientId = order.client_id;
   }
-  return { side: o.side, client_id, mint: o.mint, amount, max_slippage_bps: bps };
+  return { side: order.side, client_id: clientId, mint: order.mint, amount, max_slippage_bps: slippage };
 }
 
-export function toU64(value: unknown, what = 'amount'): U64 {
-  let n: bigint | null = null;
-  if (typeof value === 'bigint') n = value;
-  else if (typeof value === 'number' && Number.isSafeInteger(value)) n = BigInt(value);
-  else if (typeof value === 'string' && U64_RE.test(value)) n = BigInt(value);
-  if (n === null || n < 0n || n > U64_MAX) {
-    throw new OrderError(`${what} must be a u64 (bigint, decimal string or safe integer), got ${describe(value)}`);
+export function toU64(raw: unknown, label = 'amount'): U64 {
+  let parsed: bigint | null = null;
+  if (typeof raw === 'bigint') parsed = raw;
+  else if (typeof raw === 'number' && Number.isSafeInteger(raw)) parsed = BigInt(raw);
+  else if (typeof raw === 'string' && U64_PATTERN.test(raw)) parsed = BigInt(raw);
+  if (parsed === null || parsed < 0n || parsed > U64_MAX) {
+    throw new OrderError(`${label} must be a u64 (bigint, decimal string or safe integer), got ${summarise(raw)}`);
   }
-  return n.toString();
+  return parsed.toString();
 }
 
-function describe(value: unknown): string {
-  if (typeof value === 'bigint') return `${value}n`;
-  if (typeof value === 'string') return JSON.stringify(value.length > 80 ? `${value.slice(0, 77)}...` : value);
-  if (value === null || typeof value !== 'object') return String(value);
-  return Array.isArray(value) ? 'an array' : 'an object';
+function summarise(thing: unknown): string {
+  if (typeof thing === 'bigint') return `${thing}n`;
+  if (typeof thing === 'string') return JSON.stringify(thing.length > 80 ? `${thing.slice(0, 77)}...` : thing);
+  if (thing === null || typeof thing !== 'object') return String(thing);
+  return Array.isArray(thing) ? 'an array' : 'an object';
 }
 
 export async function* readLines(input: AsyncIterable<Uint8Array | string>, maxBytes = MAX_HARNESS_LINE_BYTES): AsyncGenerator<string> {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  let parts: Uint8Array[] = [];
-  let size = 0;
-  let lineNo = 0;
-  const take = (last: Uint8Array): string => {
+  let chunks: Uint8Array[] = [];
+  let buffered = 0;
+  let lineIndex = 0;
+  const flushLine = (last: Uint8Array): string => {
     let bytes: Uint8Array = last;
-    if (parts.length > 0) {
-      bytes = new Uint8Array(size);
+    if (chunks.length > 0) {
+      bytes = new Uint8Array(buffered);
       let at = 0;
-      for (const p of [...parts, last]) {
-        bytes.set(p, at);
-        at += p.byteLength;
+      for (const part of [...chunks, last]) {
+        bytes.set(part, at);
+        at += part.byteLength;
       }
     }
-    parts = [];
-    size = 0;
-    lineNo++;
+    chunks = [];
+    buffered = 0;
+    lineIndex++;
     if (bytes.byteLength > 0 && bytes[bytes.byteLength - 1] === 0x0d) bytes = bytes.subarray(0, bytes.byteLength - 1);
     try {
       return decoder.decode(bytes);
     } catch {
-      throw new ProtocolError(`input line ${lineNo} is not valid UTF-8`);
+      throw new ProtocolError(`input line ${lineIndex} is not valid UTF-8`);
     }
   };
-  const tooLong = (n: number) => new ProtocolError(`input line ${lineNo + 1} is over ${maxBytes} bytes (${n} so far)`);
+  const oversize = (n: number) => new ProtocolError(`input line ${lineIndex + 1} is over ${maxBytes} bytes (${n} so far)`);
   for await (const chunk of input) {
-    const bytes = typeof chunk === 'string' ? encoder.encode(chunk) : chunk;
-    let start = 0;
+    const raw = typeof chunk === 'string' ? encoder.encode(chunk) : chunk;
+    let cursor = 0;
     for (;;) {
-      const nl = bytes.indexOf(0x0a, start);
-      if (nl === -1) break;
-      const piece = bytes.subarray(start, nl);
-      if (size + piece.byteLength > maxBytes) throw tooLong(size + piece.byteLength);
-      size += piece.byteLength;
-      yield take(piece);
-      start = nl + 1;
+      const newlineAt = raw.indexOf(0x0a, cursor);
+      if (newlineAt === -1) break;
+      const segment = raw.subarray(cursor, newlineAt);
+      if (buffered + segment.byteLength > maxBytes) throw oversize(buffered + segment.byteLength);
+      buffered += segment.byteLength;
+      yield flushLine(segment);
+      cursor = newlineAt + 1;
     }
-    if (start < bytes.byteLength) {
-      const rest = new Uint8Array(bytes.subarray(start));
-      size += rest.byteLength;
-      if (size > maxBytes) throw tooLong(size);
-      parts.push(rest);
+    if (cursor < raw.byteLength) {
+      const tail = new Uint8Array(raw.subarray(cursor));
+      buffered += tail.byteLength;
+      if (buffered > maxBytes) throw oversize(buffered);
+      chunks.push(tail);
     }
   }
-  if (size > 0) yield take(new Uint8Array(0));
+  if (buffered > 0) yield flushLine(new Uint8Array(0));
 }
 
 export interface LineWriter {
@@ -607,73 +615,75 @@ export interface RunResult {
  * threw; unhandled, that ends the process with exit code 1.
  */
 export async function runBot(bot: Bot, io: BotIO = {}): Promise<RunResult> {
-  const input = io.input ?? process.stdin;
-  const output = io.output ?? process.stdout;
-  const encoder = new TextEncoder();
-  let state: BotState | null = null;
-  let batches = 0;
-  let lineNo = 0;
-  for await (const line of readLines(input)) {
-    lineNo++;
+  const source = io.input ?? process.stdin;
+  const sink = io.output ?? process.stdout;
+  const textEncoder = new TextEncoder();
+  let botState: BotState | null = null;
+  let batchCount = 0;
+  let lineIndex = 0;
+  for await (const line of readLines(source)) {
+    lineIndex++;
     if (line.trim() === '') continue;
-    let msg: unknown;
+    let parsed: unknown;
     try {
-      msg = JSON.parse(line);
+      parsed = JSON.parse(line);
     } catch {
-      throw new ProtocolError(`input line ${lineNo} is not JSON`);
+      throw new ProtocolError(`input line ${lineIndex} is not JSON`);
     }
-    const type = typeof msg === 'object' && msg !== null && !Array.isArray(msg) ? (msg as { type?: unknown }).type : undefined;
-    if (type === 'hello') {
-      const hello = msg as Hello;
-      if (state !== null) throw new ProtocolError(`input line ${lineNo}: a second hello`);
-      if (hello.protocol !== PROTOCOL) throw new ProtocolError(`the harness speaks ${describe(hello.protocol)}; this shim speaks ${PROTOCOL}`);
-      state = new BotState(hello);
-      await bot.onHello?.(state);
-    } else if (type === 'batch') {
-      const batch = msg as Batch;
-      if (state === null) throw new ProtocolError(`input line ${lineNo}: a batch before hello`);
-      checkBatch(batch, lineNo);
-      state.applyBatch(batch);
-      const orders = state.toOrders(await bot.onBatch(state, batch));
-      const reply: Reply = { type: 'reply', seq: batch.seq, orders };
-      const text = JSON.stringify(reply);
-      const bytes = encoder.encode(text).byteLength;
-      if (bytes > MAX_BOT_LINE_BYTES) {
-        throw new OrderError(`batch ${batch.seq}: the reply is ${bytes} bytes (max ${MAX_BOT_LINE_BYTES}); send fewer orders (caps.max_orders_per_batch is ${state.hello.caps.max_orders_per_batch})`);
+    const kind = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as { type?: unknown }).type : undefined;
+    if (kind === 'hello') {
+      const greeting = parsed as Hello;
+      if (botState !== null) throw new ProtocolError(`input line ${lineIndex}: a second hello`);
+      if (greeting.protocol !== PROTOCOL) {
+        throw new ProtocolError(`the harness speaks ${summarise(greeting.protocol)}; this shim speaks ${PROTOCOL}`);
       }
-      state.recordOrders(orders);
-      await writeLine(output, `${text}\n`);
-      batches++;
-    } else if (type === 'done') {
-      const done = msg as Done;
-      if (state === null) throw new ProtocolError(`input line ${lineNo}: done before hello`);
-      state.applyDone(done);
-      await bot.onDone?.(state, done);
-      return { state, done, batches };
+      botState = new BotState(greeting);
+      await bot.onHello?.(botState);
+    } else if (kind === 'batch') {
+      const packet = parsed as Batch;
+      if (botState === null) throw new ProtocolError(`input line ${lineIndex}: a batch before hello`);
+      validateBatch(packet, lineIndex);
+      botState.applyBatch(packet);
+      const wireOrders = botState.toOrders(await bot.onBatch(botState, packet));
+      const response: Reply = { type: 'reply', seq: packet.seq, orders: wireOrders };
+      const payload = JSON.stringify(response);
+      const byteCount = textEncoder.encode(payload).byteLength;
+      if (byteCount > MAX_BOT_LINE_BYTES) {
+        throw new OrderError(`batch ${packet.seq}: the reply is ${byteCount} bytes (max ${MAX_BOT_LINE_BYTES}); send fewer orders (caps.max_orders_per_batch is ${botState.hello.caps.max_orders_per_batch})`);
+      }
+      botState.recordOrders(wireOrders);
+      await emitLine(sink, `${payload}\n`);
+      batchCount++;
+    } else if (kind === 'done') {
+      const finish = parsed as Done;
+      if (botState === null) throw new ProtocolError(`input line ${lineIndex}: done before hello`);
+      botState.applyDone(finish);
+      await bot.onDone?.(botState, finish);
+      return { state: botState, done: finish, batches: batchCount };
     } else {
-      throw new ProtocolError(`input line ${lineNo}: unknown message type ${describe(type)}`);
+      throw new ProtocolError(`input line ${lineIndex}: unknown message type ${summarise(kind)}`);
     }
   }
-  throw new ProtocolError(state === null ? 'input ended before hello' : `input ended before done (after ${batches} batches)`);
+  throw new ProtocolError(botState === null ? 'input ended before hello' : `input ended before done (after ${batchCount} batches)`);
 }
 
-function checkBatch(batch: Batch, lineNo: number): void {
+function validateBatch(packet: Batch, lineIndex: number): void {
   const ok =
-    Number.isSafeInteger(batch.seq) &&
-    Number.isSafeInteger(batch.slot) &&
-    Array.isArray(batch.events) &&
-    Array.isArray(batch.marks) &&
-    Array.isArray(batch.fills) &&
-    typeof batch.account === 'object' &&
-    batch.account !== null &&
-    Array.isArray(batch.account.positions);
-  if (!ok) throw new ProtocolError(`input line ${lineNo}: malformed batch`);
+    Number.isSafeInteger(packet.seq) &&
+    Number.isSafeInteger(packet.slot) &&
+    Array.isArray(packet.events) &&
+    Array.isArray(packet.marks) &&
+    Array.isArray(packet.fills) &&
+    typeof packet.account === 'object' &&
+    packet.account !== null &&
+    Array.isArray(packet.account.positions);
+  if (!ok) throw new ProtocolError(`input line ${lineIndex}: malformed batch`);
 }
 
-function writeLine(output: LineWriter, text: string): Promise<void> | void {
-  const ok = output.write(text);
-  if (ok === false && typeof output.once === 'function') {
-    const once = output.once.bind(output);
+function emitLine(sink: LineWriter, text: string): Promise<void> | void {
+  const ok = sink.write(text);
+  if (ok === false && typeof sink.once === 'function') {
+    const once = sink.once.bind(sink);
     return new Promise<void>((resolve) => {
       once('drain', resolve);
     });
