@@ -9,11 +9,26 @@
 // committed; one who stakes 5+ SOL is usually about to dump; a launch with
 // fewer than four outside buyers has no crowd to carry it anywhere. So the
 // bot only buys launches that clear that bar, inside their first 3 slots,
-// small (a single order, capped at 1% of the curve's real SOL reserve), tops
-// up once into strength (+5% while flow stays net buying), and gets out
-// quickly: take profit at +15%, a wide -40% safety stop that almost never
-// triggers, a 200-slot holding limit, and an instant exit the moment the
-// creator sells.
+// small (a single order, capped at 1% of the curve's real SOL reserve), and
+// gets out quickly: a take profit at +15% (taken as a full bank, see below),
+// a wide -40% safety stop that almost never triggers, a 400-slot holding
+// limit, and an instant exit the moment the creator sells.
+//
+// The exit is built as a tiered bank plus a trailing stop, and the sweep
+// across the dev window decided how they are set: a partial bank and a trail
+// both LOSE here — coins that reach +25% usually retrace before any trailing
+// stop can catch them, and a higher fixed take profit (tested +20% to +40%)
+// loses more coins than it gains. So the bank is set to sell the whole
+// position at +15% and the trail is disarmed; the tiered machinery stays in
+// the code, with its parameters, because that is the honest record of what
+// was tried and what the window actually rewards. What does raise the
+// ceiling is time and selective size: the holding limit is 400 slots (more
+// coins reach +15% if they are given longer), the single add only fires
+// after a real +10% step (adding into small wiggles just drags the blended
+// cost up and turns wins into losses), and the first buy is conviction
+// scaled — a stronger launch (deeper crowd, a maker staking in the upper
+// half of the band) aims for a bigger stake, though the 1%-of-reserve cap
+// binds first on most coins, so the scaling rarely moves the size.
 //
 // A second mode rides the runners: a coin that already paid out once may be
 // bought one more time if it prints a fresh high above the exit price within
@@ -52,6 +67,18 @@ export interface Params {
   maxAge: number;
   /** Lamports to aim for per coin in total (each reply is still capped at 1% of real SOL). */
   stakeLamports: bigint;
+  /**
+   * Conviction scaling: a first buy aims for stakeLamports plus this much per
+   * conviction point (crowd depth, two tiers, plus a maker stake in the upper
+   * half of the band). Stronger launches get more size; weak ones stay small.
+   * In practice the 1%-of-reserve cap binds first on most coins, so the
+   * scaling moves the size only where the reserve allows it.
+   */
+  stakeStepLamports: bigint;
+  /** Crowd size earning one conviction point; twice it earns a second. */
+  convictionCrowd: number;
+  /** Maker stake (lamports) at/above which the launch earns a conviction point. */
+  convictionMaker: bigint;
   /** Smallest single buy worth paying the tx fee for. */
   minBuyLamports: bigint;
   /** Buys after the first one, each on a later batch, while the coin keeps qualifying. */
@@ -62,10 +89,21 @@ export interface Params {
   addDelay: number;
   /** Lamports per add (each still capped at 1% of real SOL). */
   addLamports: bigint;
-  /** Exit when the position is worth this much over its cost (bps). */
-  tpBps: number;
   /** Exit when it is worth this much under its cost (bps). */
   slBps: number;
+  /**
+   * Tiered exit: once the position is up bankBps, sell bankFracBps of the
+   * tokens (banking a fraction locks in a win while the rest keeps running);
+   * the remainder rides with a trailing stop. Set bankFracBps to 10000 and
+   * the bank is the whole position — a fixed take profit at +bankBps.
+   */
+  bankBps: number;
+  /** Basis points of the holding sold at the bank level (0 = no partial bank). */
+  bankFracBps: number;
+  /** The trailing stop arms once the best ratio seen reaches this (bps over cost). */
+  trailArmBps: number;
+  /** Exit when the ratio falls this far (bps) below its best seen. */
+  trailBps: number;
   /** Exit after holding this many slots. */
   maxHold: number;
   /** Maker sold before entry: skip the coin. Exit when the maker sells while held. */
@@ -77,12 +115,18 @@ export interface Params {
    * the exit price with net buying flow and fresh buyers. Runners are the
    * coins that complete; one re-entry lets the bot stay on them.
    */
-  reenterWindow: number;
+  maxReenters: number;
   /** New high above the exit price (bps) that arms a re-entry. */
   reenterStepBps: number;
   /** Net flow window (slots) and distinct buyers in it a re-entry needs. */
   reenterFlowWindow: number;
   reenterMinCrowd: number;
+  /**
+   * Stake aimed for on a runner re-entry (lamports). A re-entry buys a proven
+   * runner whose reserve has grown, so the 1%-of-reserve cap binds far less
+   * than on a first buy — a bigger target here is where size can actually land.
+   */
+  reenterStakeLamports: bigint;
   /** Slippage allowed on buys and on sells (bps). */
   buySlippageBps: number;
   sellSlippageBps: number;
@@ -97,20 +141,28 @@ export const DEFAULT_PARAMS: Params = {
   minAge: 0,
   maxAge: 3,
   stakeLamports: 300_000_000n,
+  stakeStepLamports: 150_000_000n,
+  convictionCrowd: 6,
+  convictionMaker: 1_125_000_000n,
   minBuyLamports: 5_000_000n,
   maxAdds: 1,
-  addStepBps: 500,
+  addStepBps: 1000,
   addDelay: 2,
-  addLamports: 100_000_000n,
-  tpBps: 1500,
+  addLamports: 150_000_000n,
   slBps: 4000,
-  maxHold: 200,
+  bankBps: 1500,
+  bankFracBps: 10_000,
+  trailArmBps: 999_999,
+  trailBps: 2500,
+  maxHold: 400,
   skipMakerSold: true,
   exitOnMakerSell: true,
+  maxReenters: 1,
   reenterWindow: 150,
   reenterStepBps: 1000,
   reenterFlowWindow: 20,
   reenterMinCrowd: 3,
+  reenterStakeLamports: 300_000_000n,
   buySlippageBps: 10_000,
   sellSlippageBps: 10_000,
 };
@@ -170,6 +222,16 @@ interface OpenPos {
   feesPaid: bigint;
   /** Best liquidation value seen (lamports); used only if a trailing stop is ever armed. */
   peakValue: bigint;
+  /** Whether the partial bank at +bankBps has already been taken. */
+  banked: boolean;
+  /**
+   * Best worth/cost ratio seen, in bps (10_000 = break-even). A ratio, not a
+   * lamport value, so partial banks and adds leave it comparable: a bank
+   * scales worth and cost together, and an add re-arms it (see justAdded).
+   */
+  peakRatioBps: number;
+  /** A buy filled into this position since the last exit check: re-arm the trail at the new blended cost. */
+  justAdded: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +269,26 @@ function rosePast(vq: bigint, vt: bigint, refVq: bigint, refVt: bigint, stepBps:
 /** The smaller of two lamport amounts. */
 function smallerLamports(a: bigint, b: bigint): bigint {
   return a < b ? a : b;
+}
+
+/**
+ * Conviction points for a launch, 0-3: crowd depth (two tiers) plus a maker
+ * stake in the upper half of the band. The crowd is the honest tell — more
+ * distinct wallets buying beside the creator means more demand to carry a
+ * run — and a maker staking above the band's midpoint is staking more of
+ * their own SOL on it.
+ */
+function convictionPoints(launch: Launch, cfg: Params): number {
+  let points = 0;
+  if (launch.crowd.size >= cfg.convictionCrowd) points += 1;
+  if (launch.crowd.size >= cfg.convictionCrowd * 2) points += 1;
+  if (launch.makerStake >= cfg.convictionMaker) points += 1;
+  return points;
+}
+
+/** Total stake aimed for on a first buy: base stake plus a step per conviction point. */
+function convictionStake(launch: Launch, cfg: Params): bigint {
+  return cfg.stakeLamports + BigInt(convictionPoints(launch, cfg)) * cfg.stakeStepLamports;
 }
 
 // ---------------------------------------------------------------------------
@@ -335,9 +417,13 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
         const position = openPositions.get(fill.mint);
         if (fill.status !== 'rejected' && position !== undefined) position.feesPaid += BigInt(fill.tx_fee_lamports);
         if (fill.side === 'buy' && fill.status === 'filled' && position === undefined) {
-          openPositions.set(fill.mint, { openSlot: fill.slot, feesPaid: BigInt(fill.tx_fee_lamports), peakValue: 0n });
+          openPositions.set(fill.mint, { openSlot: fill.slot, feesPaid: BigInt(fill.tx_fee_lamports), peakValue: 0n, banked: false, peakRatioBps: 10_000, justAdded: false });
           const launch = launches.get(fill.mint);
           if (launch !== undefined) launch.opens += 1;
+        } else if (fill.side === 'buy' && fill.status === 'filled' && position !== undefined) {
+          // An add filled into an open position: the blended cost moved, so the
+          // trailing stop must re-arm from the new ratio, not chase the old peak.
+          position.justAdded = true;
         }
       }
       for (const mint of [...sellingOut]) if (!sellInFlight(state, mint)) sellingOut.delete(mint);
@@ -353,7 +439,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
         const launch = launches.get(mint);
         let position = openPositions.get(mint);
         if (position === undefined) {
-          position = { openSlot: state.slot, feesPaid: txFee, peakValue: 0n };
+          position = { openSlot: state.slot, feesPaid: txFee, peakValue: 0n, banked: false, peakRatioBps: 10_000, justAdded: false };
           openPositions.set(mint, position);
         }
         let mark = marks.get(mint);
@@ -365,18 +451,60 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
         const worth = netSaleProceeds(holding.token_amount, mark.vq, mark.vt) - txFee;
         const costBasis = holding.cost_lamports + position.feesPaid;
         if (worth > position.peakValue) position.peakValue = worth;
+        // Worth over cost as a ratio in bps. It is invariant under partial
+        // sales (worth and cost scale together), so the bank and the trail
+        // both read it, and a runner can pay out in stages instead of
+        // stopping dead at one fixed take-profit level.
+        const ratioBps = costBasis > 0n ? Number((worth * BPS_DENOM) / costBasis) : 10_000;
+        if (position.justAdded) {
+          // The blended cost just moved: re-arm the trail from the new ratio.
+          position.peakRatioBps = ratioBps;
+          position.justAdded = false;
+        } else if (ratioBps > position.peakRatioBps) {
+          position.peakRatioBps = ratioBps;
+        }
+        // Bank once: sell a fraction at +bankBps, keep the rest running.
+        if (!position.banked && cfg.bankFracBps > 0 && ratioBps >= 10_000 + cfg.bankBps) {
+          const bankTokens = (holding.token_amount * BigInt(cfg.bankFracBps)) / BPS_DENOM;
+          if (bankTokens > 0n) {
+            orders.push({ side: 'sell', mint, token_amount: bankTokens, max_slippage_bps: cfg.sellSlippageBps });
+            sellingOut.add(mint);
+            position.banked = true;
+            if (bankTokens >= holding.token_amount && launch !== undefined) {
+              // A full bank is a take-profit exit: arm one runner re-entry,
+              // exactly as the old fixed take profit did.
+              launch.exitSlot = state.slot;
+              launch.exitVq = mark.vq;
+              launch.exitVt = mark.vt;
+              launch.exitedAtProfit = true;
+              launch.buysPlaced = 0;
+              launch.spentSoFar = 0n;
+            }
+            continue;
+          }
+        }
         let shouldExit = false;
-        let profitExit = false;
+        let trailExit = false;
         if (costBasis > 0n) {
-          if (worth * BPS_DENOM >= costBasis * (BPS_DENOM + BigInt(cfg.tpBps))) {
+          // Trailing stop: arms once the peak ratio cleared +trailArmBps, then
+          // exits when the ratio falls trailBps below its best, so a runner
+          // can reach multi-x while a faded one still gives most of it back.
+          if (
+            position.peakRatioBps >= 10_000 + cfg.trailArmBps &&
+            ratioBps * 10_000 <= position.peakRatioBps * (10_000 - cfg.trailBps)
+          ) {
             shouldExit = true;
-            profitExit = true;
+            trailExit = true;
           }
           if (worth * BPS_DENOM <= costBasis * (BPS_DENOM - BigInt(cfg.slBps))) shouldExit = true;
         }
         if (state.slot - position.openSlot >= cfg.maxHold) shouldExit = true;
         if (launch !== undefined && cfg.exitOnMakerSell && launch.makerSold) shouldExit = true;
         if (!shouldExit) continue;
+        // A full exit on the trailing stop is a profit-taking exit: the coin
+        // ran, so it stays alive for one runner re-entry. A stop, time or
+        // maker-sell exit closes it for good, as the old take-profit rule did.
+        const profitExit = trailExit;
         orders.push({ side: 'sell', mint, token_amount: holding.token_amount, max_slippage_bps: cfg.sellSlippageBps });
         sellingOut.add(mint);
         if (launch !== undefined) {
@@ -404,7 +532,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
         if (launch.closed || launch.finished) continue;
         const age = state.slot - launch.bornSlot;
         const isAdd = launch.buysPlaced > 0;
-        const isReenter = !isAdd && launch.opens === 1 && launch.exitedAtProfit;
+        const isReenter = !isAdd && launch.opens >= 1 && launch.opens <= cfg.maxReenters && launch.exitedAtProfit;
         if (!isAdd && !isReenter && age > cfg.maxAge) {
           launch.closed = true;
           continue;
@@ -464,7 +592,9 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
           if (launch.makerStake < cfg.minMakerBuy || launch.makerStake > cfg.maxMakerBuy) continue;
           if (launch.tradeCount < 1 || launch.crowd.size < cfg.minCrowd) continue;
         }
-        const room = cfg.stakeLamports - launch.spentSoFar;
+        // A runner re-entry aims for its own (larger) stake: the coin has
+        // already proven it can run, and its grown reserve lifts the cap.
+        const room = (isReenter ? cfg.reenterStakeLamports : convictionStake(launch, cfg)) - launch.spentSoFar;
         if (room < cfg.minBuyLamports) continue;
         const replyCap = perReplyBuyCap(state, launch.mint);
         const amount = smallerLamports(room, replyCap);
